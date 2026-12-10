@@ -42,12 +42,19 @@ export async function POST(req: NextRequest) {
         { success: false, message: "Awaiting admin approval" },
         { status: 400 },
       );
+    const applianceSsoId = process.env.APPLIANCE_SSO_SUPERADMIN_ID?.trim();
+    const openApplianceDashboard =
+      user.status === "verified" &&
+      user.dept === "super" &&
+      Boolean(applianceSsoId) &&
+      String(user._id) === applianceSsoId;
     const response = NextResponse.json(
       {
         success: true,
         message: "Logged in successfully",
-        redirect:
-          user.dept in DEPT_HOME
+        redirect: openApplianceDashboard
+          ? "/appliances/sso"
+          : user.dept in DEPT_HOME
             ? DEPT_HOME[user.dept as keyof typeof DEPT_HOME]
             : "/",
       },
