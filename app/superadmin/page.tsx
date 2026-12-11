@@ -1,5 +1,9 @@
 "use client";
-import React, { useEffect, useMemo, useState } from "react";
+import React, {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useRouter } from "next/navigation";
 import {
   Area,
@@ -15,6 +19,18 @@ import {
   YAxis,
 } from "recharts";
 import { useTheme } from "next-themes";
+import {
+  PERIODS,
+  bucketsFor,
+  percentChange,
+  prettyDay,
+  sumRange,
+  windowFor,
+  type DailySeries,
+  type DivisionSeries,
+  type PeriodName,
+  type Sum,
+} from "@/lib/period";
 
 type DashboardSection =
   | "Overview"
@@ -22,49 +38,32 @@ type DashboardSection =
   | "Sales & Orders"
   | "Inventory"
   | "Customers"
-  | "Staff & Roles"
+  | "Admin & Roles"
   | "Reports"
   | "Activity Log"
-  | "Settings"
-  | "Design System";
+  | "Settings";
 
 type OrganizationName =
   | "All Organizations"
   | "Appliances Division"
   | "Instruments Division"
   | "Vehicles Division";
-type PeriodName = "YTD" | "This quarter" | "Last 30 days" | "This month";
-type Department =
-  | "Operations"
-  | "Sales"
-  | "Finance"
-  | "Warehouse"
-  | "Human Resources"
-  | "Engineering"
-  | "Procurement";
-type StaffRole =
-  | "Super Admin"
-  | "Organization Admin"
-  | "Manager"
-  | "Staff"
-  | "Viewer";
-type StaffStatus = "Active" | "Invited" | "Suspended";
+type AdminDept = "vehicle" | "musical" | "appliance" | "super" | "none";
+type StaffStatus = "Active" | "No access";
 
+// one row per admin account (Mongo `admins` collection)
 type StaffMember = {
   id: string;
   name: string;
   email: string;
-  organization:
-    | Exclude<OrganizationName, "All Organizations">
-    | "All Divisions";
-  department: Department;
-  role: StaffRole;
-  status: StaffStatus;
-  lastActive: string;
+  dept: AdminDept;
+  status: "verified" | "unverified";
+  added: string;
 };
 
 type SearchItem = {
   title: string;
+  keywords?: string;
   type: string;
   section: DashboardSection;
   organization?: Exclude<OrganizationName, "All Organizations">;
@@ -95,7 +94,7 @@ const metricDefinitions: MetricDefinition[] = [
     values: [4, 5, 3, 6, 4, 7, 5, 6, 4, 7, 5, 6],
   },
   {
-    label: "Completed Orders",
+    label: "Orders",
     icon: "▣",
     chart: "var(--chart-2)",
     values: [3, 5, 4, 6, 5, 7, 4, 5, 6, 4, 7, 6],
@@ -132,28 +131,24 @@ const organizationOptions: OrganizationName[] = [
   "Instruments Division",
   "Vehicles Division",
 ];
-const periodOptions: PeriodName[] = [
-  "YTD",
-  "This quarter",
-  "Last 30 days",
-  "This month",
+const periodOptions: PeriodName[] = PERIODS;
+const deptOptions: { value: AdminDept; label: string }[] = [
+  { value: "none", label: "Unassigned" },
+  { value: "vehicle", label: "Vehicles Division" },
+  { value: "musical", label: "Instruments Division" },
+  { value: "appliance", label: "Appliances Division" },
+  { value: "super", label: "Super Admin (all divisions)" },
 ];
-const departments: Department[] = [
-  "Operations",
-  "Sales",
-  "Finance",
-  "Warehouse",
-  "Human Resources",
-  "Engineering",
-  "Procurement",
-];
-const roles: StaffRole[] = [
-  "Super Admin",
-  "Organization Admin",
-  "Manager",
-  "Staff",
-  "Viewer",
-];
+const deptLabel = (dept: AdminDept): string =>
+  deptOptions.find((option) => option.value === dept)?.label ?? "Unassigned";
+const roleOf = (dept: AdminDept): string =>
+  dept === "super"
+    ? "Super Admin"
+    : dept === "none"
+      ? "—"
+      : "Organization Admin";
+const statusOf = (member: StaffMember): StaffStatus =>
+  member.status === "verified" ? "Active" : "No access";
 
 const navigation: { label: DashboardSection; icon: string; badge?: string }[] =
   [
@@ -162,7 +157,7 @@ const navigation: { label: DashboardSection; icon: string; badge?: string }[] =
     { label: "Sales & Orders", icon: "⌑" },
     { label: "Inventory", icon: "◈" },
     { label: "Customers", icon: "♙" },
-    { label: "Staff & Roles", icon: "♧" },
+    { label: "Admin & Roles", icon: "♧" },
     { label: "Reports", icon: "▤" },
     { label: "Activity Log", icon: "◷" },
     { label: "Settings", icon: "⚙" },
@@ -202,7 +197,7 @@ type ActivityRow = {
   time: string;
   type: string;
 };
-type VehicleDetail = {
+type DivisionDetail = {
   orders: OrderRow[];
   inventory: InventoryRow[];
   customers: CustomerRow[];
@@ -212,8 +207,6 @@ type VehicleDetail = {
   marginPct: number | null;
 };
 
-const searchItems: SearchItem[] = [];
-
 const formatCurrency = (value: number): string =>
   `₱${value.toLocaleString("en-PH")}`;
 
@@ -221,7 +214,7 @@ const statusStyle = (status: string): string => {
   if (status === "Active" || status === "Paid")
     return "bg-chart-2/10 text-chart-2";
   if (
-    status === "Invited" ||
+    status === "No access" ||
     status === "Pending" ||
     status === "Processing" ||
     status === "Review" ||
@@ -246,6 +239,9 @@ type Summary = {
   monthly?: MonthlyRow[];
   grossSales?: number;
   completedOrders?: number;
+  unitsSold?: number;
+  branchId?: string;
+  currency?: string;
   start?: string;
   end?: string;
 };
@@ -284,6 +280,15 @@ const NoData: React.FC<{ title: string; note: string }> = ({ title, note }) => (
   </section>
 );
 
+const STATS_CACHE_KEY = "szkc.superadmin.stats.v1";
+
+const Skeleton: React.FC<{ className?: string }> = ({ className = "" }) => (
+  <div
+    aria-hidden="true"
+    className={`animate-pulse rounded-xl border border-border bg-muted/60 ${className}`}
+  />
+);
+
 const MetricCard: React.FC<{ metric: Metric }> = ({ metric }) => (
   <article className="min-w-0 rounded-xl border border-border bg-card p-3 shadow-sm sm:p-4">
     <div className="flex items-start justify-between gap-2">
@@ -304,6 +309,17 @@ const MetricCard: React.FC<{ metric: Metric }> = ({ metric }) => (
     >
       {metric.value}
     </p>
+    {metric.change && (
+      <p
+        className={`mt-0.5 text-[10px] font-medium ${metric.positive ? "text-chart-2" : "text-destructive"}`}
+      >
+        {metric.positive ? "▲" : "▼"} {metric.change.replace(/^[+−]/, "")}
+        <span className="font-normal text-muted-foreground">
+          {" "}
+          vs previous period
+        </span>
+      </p>
+    )}
     {metric.trend.length > 1 && (
       <div className="mt-2 h-8 w-full" aria-hidden="true">
         <ResponsiveContainer width="100%" height="100%">
@@ -325,10 +341,14 @@ const MetricCard: React.FC<{ metric: Metric }> = ({ metric }) => (
   </article>
 );
 
-type ChartSeries = { key: string; label: string; color: string };
+type ChartSeries = {
+  key: string;
+  label: string;
+  color: string;
+  partial?: boolean;
+};
 type MonthlyChartRow = Record<string, string | number | undefined>;
 
-// Monthly lines per division when the APIs provide monthly data, otherwise the top products.
 const RevenueChart: React.FC<{
   data: { name: string; value: number }[];
   monthly: MonthlyChartRow[];
@@ -372,11 +392,13 @@ const RevenueChart: React.FC<{
           <YAxis
             axisLine={false}
             tickLine={false}
-            tickFormatter={(value: number) => `₱${Math.round(value)}M`}
+            tickFormatter={(value: number) =>
+              `₱${value >= 10 ? Math.round(value) : Number(value.toFixed(1))}M`
+            }
             tick={{ fill: "var(--muted-foreground)", fontSize: 9 }}
           />
           {byMonth ? (
-            series.map((item) => (
+            series.flatMap((item) => [
               <Area
                 key={item.key}
                 type="monotone"
@@ -385,8 +407,23 @@ const RevenueChart: React.FC<{
                 strokeWidth={1.8}
                 fill={`url(#${item.key}Fill)`}
                 connectNulls
-              />
-            ))
+              />,
+              ...(item.partial
+                ? [
+                    <Area
+                      key={`${item.key}__mtd`}
+                      type="monotone"
+                      dataKey={`${item.key}__mtd`}
+                      stroke={item.color}
+                      strokeWidth={1.8}
+                      strokeDasharray="4 3"
+                      fill="none"
+                      connectNulls
+                      legendType="none"
+                    />,
+                  ]
+                : []),
+            ])
           ) : (
             <Area
               type="monotone"
@@ -408,7 +445,8 @@ const Graph: React.FC<{
   monthly: MonthlyChartRow[];
   series: ChartSeries[];
   note: string;
-}> = ({ data, monthly, series, note }) => (
+  subtitle?: string;
+}> = ({ data, monthly, series, note, subtitle = "Monthly gross sales" }) => (
   <article className="min-w-0 rounded-xl border border-border bg-card p-4 shadow-sm sm:p-5">
     <div className="mb-3">
       <h2 className="text-sm font-semibold">
@@ -416,7 +454,7 @@ const Graph: React.FC<{
       </h2>
       <p className="mt-1 text-[10px] text-muted-foreground">
         {monthly.length > 0
-          ? "Monthly gross sales (₱M)"
+          ? `${subtitle} (₱M)`
           : "Gross sales (₱M) from live division data"}
       </p>
     </div>
@@ -450,16 +488,20 @@ const Graph: React.FC<{
 const Page: React.FC = () => {
   const [organization, setOrganization] =
     useState<OrganizationName>("All Organizations");
-  const [period, setPeriod] = useState<PeriodName>("YTD");
+  const [period, setPeriod] = useState<PeriodName>("All time");
   const [activeSection, setActiveSection] =
     useState<DashboardSection>("Overview");
   const [search, setSearch] = useState("");
-  const { theme, setTheme } = useTheme();
+  const { theme, setTheme, resolvedTheme } = useTheme();
+  const mounted = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false,
+  );
   const [searchOpen, setSearchOpen] = useState(false);
   const [organizationOpen, setOrganizationOpen] = useState(false);
   const [periodOpen, setPeriodOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [darkMode, setDarkMode] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [reportsOpen, setReportsOpen] = useState(false);
   const [notice, setNotice] = useState("");
@@ -468,54 +510,125 @@ const Page: React.FC = () => {
   );
   const [divisions, setDivisions] = useState<
     Partial<Record<DivisionKey, Summary | null>> & {
-      vehicleDetail?: VehicleDetail | null;
+      vehicleDetail?: DivisionDetail | null;
+      applianceDetail?: DivisionDetail | null;
+      musicalDetail?: DivisionDetail | null;
+      daily?: Partial<Record<DivisionKey, DailySeries | null>>;
+      today?: string;
       admins?: StaffMember[];
     }
   >({});
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(0);
+  // Placeholder only; replaced with the real date after mount (see effect below).
+  const [fallbackToday, setFallbackToday] = useState("1970-01-01");
   const [staff, setStaff] = useState<StaffMember[]>(initialStaff);
-  const [departmentFilter, setDepartmentFilter] = useState<
-    "All departments" | Department
-  >("All departments");
   const [staffStatusFilter, setStaffStatusFilter] = useState<
     "All statuses" | StaffStatus
   >("All statuses");
-  const [settings, setSettings] = useState({
-    dailyDigest: true,
-    lowStockAlerts: true,
-    securityAlerts: true,
-    weeklyReport: false,
-  });
+  const [adminsLoaded, setAdminsLoaded] = useState(false);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [settings, setSettings] = useState({ lowStockAlerts: true });
 
   useEffect(() => {
+    setFallbackToday(
+      new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10),
+    );
+    // show the last numbers instantly, then refresh them in the background
+    let hadCache = false;
+    try {
+      const raw = sessionStorage.getItem(STATS_CACHE_KEY);
+      if (raw) {
+        const cached = JSON.parse(raw) as { at: number; data: typeof divisions };
+        setDivisions(cached.data);
+        setUpdatedAt(cached.at);
+        setLoading(false);
+        hadCache = true;
+      }
+    } catch {}
+    setRefreshing(true);
     fetch("/api/v1/superadmin/stats")
       .then((res) => res.json())
-      .then(setDivisions)
-      .catch(() => setDivisions({}));
+      .then((data) => {
+        if (data?.today) {
+          setDivisions(data);
+          setUpdatedAt(Date.now());
+          setNowMs(Date.now());
+          try {
+            sessionStorage.setItem(
+              STATS_CACHE_KEY,
+              JSON.stringify({ at: Date.now(), data }),
+            );
+          } catch {}
+        } else if (!hadCache) setDivisions({});
+      })
+      .catch(() => {
+        if (!hadCache) setDivisions({});
+      })
+      .finally(() => {
+        setLoading(false);
+        setRefreshing(false);
+      });
     fetch("/api/v1/auth/me")
       .then((res) => res.json())
       .then((data) => data.success && setMe(data))
       .catch(() => setMe(null));
   }, []);
-  const detail = divisions.vehicleDetail ?? null;
-  const orders = detail?.orders ?? [];
-  const inventory = detail?.inventory ?? [];
-  const customers = detail?.customers ?? [];
-  const activities = detail?.activities ?? [];
-  const admins = divisions.admins;
+  const detailParts = (
+    [
+      ["vehicle", divisions.vehicleDetail],
+      ["appliance", divisions.applianceDetail],
+      ["musical", divisions.musicalDetail],
+    ] as const
+  ).flatMap(([key, d]) => (d ? [{ key, ...divisionMeta[key], d }] : []));
+  const byRecent = <T,>(rows: T[], pick: (row: T) => string) =>
+    rows.slice().sort((a, b) => pick(b).localeCompare(pick(a)));
+  const orders = byRecent(
+    detailParts.flatMap((p) => p.d.orders),
+    (row) => row.date,
+  );
+  const inventory = detailParts.flatMap((p) => p.d.inventory);
+  const customers = detailParts.flatMap((p) => p.d.customers);
+  const activities = byRecent(
+    detailParts.flatMap((p) => p.d.activities),
+    (row) => row.time,
+  );
   useEffect(() => {
-    if (admins) setStaff(admins);
-  }, [admins]);
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+  useEffect(() => {
+    fetch("/api/v1/superadmin/admins")
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.admins) {
+          setStaff(data.admins);
+          setAdminsLoaded(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
   const router = useRouter();
   const logout = async () => {
+    try {
+      sessionStorage.removeItem(STATS_CACHE_KEY);
+    } catch {}
     await fetch("/api/v1/auth/logout", { method: "POST" });
     router.replace("/");
     router.refresh();
   };
+  const updatedLabel = (() => {
+    if (!updatedAt) return "";
+    const minutes = nowMs ? Math.floor((nowMs - updatedAt) / 60000) : 0;
+    return minutes < 1 ? "just now" : `${minutes} min ago`;
+  })();
   const displayName = me?.fullName || me?.email || "Admin";
   const firstName = me?.fullName ? me.fullName.split(" ")[0] : displayName;
 
   const query = search.trim().toLowerCase();
-  // A division is "live" once its API returns products. Add its URL in the stats route and it turns on here.
+
   const liveList = divisionKeys.flatMap((key) => {
     const data = divisions[key];
     return data?.products?.length ? [{ key, ...divisionMeta[key], data }] : [];
@@ -538,6 +651,9 @@ const Page: React.FC = () => {
     )
     .sort((a, b) => b.value - a.value)
     .slice(0, 10);
+  const applianceSummary = selectedLive.find(
+    (item) => item.key === "appliance",
+  )?.data;
   const applianceTop = (
     selectedLive.find((item) => item.key === "appliance")?.data.products ?? []
   )
@@ -546,33 +662,72 @@ const Page: React.FC = () => {
     .sort((a, b) => b.grossSales - a.grossSales)
     .slice(0, 15);
   const monthlyLive = selectedLive.filter((item) => item.data.monthly?.length);
-  const monthKeys = Array.from(
-    new Set(
-      monthlyLive.flatMap((item) =>
-        (item.data.monthly ?? []).map((row) => row.month),
-      ),
-    ),
-  ).sort();
-  const monthlyData: MonthlyChartRow[] = monthKeys.map((month) => ({
-    month: new Date(`${month}-01T00:00:00`).toLocaleString("en", {
-      month: "short",
-      year: "2-digit",
-    }),
-    ...Object.fromEntries(
-      monthlyLive.map((item) => {
-        const row = item.data.monthly?.find((entry) => entry.month === month);
-        return [
-          item.key,
-          row ? Number((row.grossSales / 1_000_000).toFixed(2)) : undefined,
-        ];
-      }),
-    ),
-  }));
+  const today = divisions.today ?? fallbackToday;
+  const seriesOf = (item: (typeof liveList)[number]): DivisionSeries => ({
+    monthly: item.data.monthly ?? [],
+    daily: divisions.daily?.[item.key] ?? null,
+  });
+  const firstMonthOf = (item: (typeof liveList)[number]) =>
+    (item.data.monthly ?? []).map((row) => row.month).sort()[0] ?? "";
+  const earliestMonth = monthlyLive.map(firstMonthOf).sort()[0];
+  const win = windowFor(
+    period,
+    today,
+    earliestMonth ? `${earliestMonth}-01` : today,
+  );
+  const periodReady =
+    isDataExist && selectedLive.every((item) => item.data.monthly?.length);
+  const sumFor = (items: typeof selectedLive, a: string, b: string): Sum =>
+    items.reduce<Sum>(
+      (acc, item) => {
+        const r = sumRange(seriesOf(item), a, b);
+        return {
+          sales: acc.sales + r.sales,
+          orders: acc.orders + r.orders,
+          approx: acc.approx || r.approx,
+        };
+      },
+      { sales: 0, orders: 0, approx: false },
+    );
+  const cur = sumFor(selectedLive, win.start, win.end);
+  const prev =
+    win.prevStart && win.prevEnd
+      ? sumFor(selectedLive, win.prevStart, win.prevEnd)
+      : null;
+  const { buckets, daily: dayMode, partialLast } = bucketsFor(win, today);
+  const monthlyData: MonthlyChartRow[] = monthlyLive.length
+    ? buckets.map((bucket) => ({
+        month: bucket.label,
+        ...Object.fromEntries(
+          monthlyLive.map((item) => [
+            item.key,
+            bucket.b.slice(0, 7) < firstMonthOf(item)
+              ? undefined
+              : Number(
+                  (
+                    sumRange(seriesOf(item), bucket.a, bucket.b).sales /
+                    1_000_000
+                  ).toFixed(3),
+                ),
+          ]),
+        ),
+      }))
+    : [];
+  if (partialLast && monthlyData.length > 1) {
+    const n = monthlyData.length;
+    for (const item of monthlyLive) {
+      monthlyData[n - 2][`${item.key}__mtd`] = monthlyData[n - 2][item.key];
+      monthlyData[n - 1][`${item.key}__mtd`] = monthlyData[n - 1][item.key];
+      monthlyData[n - 1][item.key] = undefined;
+    }
+  }
   const chartSeries: ChartSeries[] = monthlyLive.map((item) => ({
     key: item.key,
     label: item.label,
     color: item.color,
+    partial: partialLast,
   }));
+  const chartSubtitle = `${dayMode ? "Daily" : "Monthly"} gross sales · ${prettyDay(win.start)} – ${prettyDay(win.end)}${partialLast ? " · dotted = month to date" : ""}`;
   const missingMonthly = selectedLive
     .filter((item) => !item.data.monthly?.length)
     .map((item) => item.label);
@@ -580,60 +735,69 @@ const Page: React.FC = () => {
     monthlyLive.length > 0 && missingMonthly.length > 0
       ? `Monthly data not available yet for: ${missingMonthly.join(", ")}`
       : "";
-  // Sparklines only when every selected division has monthly data, so the trend matches the number shown.
-  const trendReady = isDataExist && missingMonthly.length === 0;
-  const monthlySum = (pick: (row: MonthlyRow) => number) =>
-    monthKeys.map((month) =>
-      selectedLive.reduce(
-        (sum, item) =>
-          sum +
-          pick(
-            item.data.monthly?.find((row) => row.month === month) ?? {
-              month,
-              grossSales: 0,
-              orders: 0,
-            },
-          ),
-        0,
-      ),
-    );
+
+  const bucketTotals = periodReady
+    ? buckets.map((bucket) => sumFor(selectedLive, bucket.a, bucket.b))
+    : [];
   const trendFor = (index: number): number[] => {
-    if (!trendReady) return [];
-    if (index === 0) return monthlySum((row) => row.grossSales);
-    if (index === 1) return monthlySum((row) => row.orders);
-    if (index === 3) {
-      const gross = monthlySum((row) => row.grossSales);
-      const orders = monthlySum((row) => row.orders);
-      return gross.map((value, i) => (orders[i] > 0 ? value / orders[i] : 0));
-    }
+    if (!periodReady) return [];
+    if (index === 0) return bucketTotals.map((t) => t.sales);
+    if (index === 1) return bucketTotals.map((t) => t.orders);
+    if (index === 3)
+      return bucketTotals.map((t) => (t.orders > 0 ? t.sales / t.orders : 0));
     return [];
   };
+  const rangeText = `${prettyDay(win.start)} – ${prettyDay(win.end)}${cur.approx ? " · approx." : ""}`;
   const totals = isDataExist
-    ? {
-        revenue: selectedLive.reduce(
-          (sum, item) => sum + (item.data.grossSales ?? 0),
-          0,
-        ),
-        orders: selectedLive.reduce(
-          (sum, item) => sum + (item.data.completedOrders ?? 0),
-          0,
-        ),
-        range:
-          selectedLive.length === 1
-            ? `${selectedLive[0].data.start ?? ""} to ${selectedLive[0].data.end ?? ""}`
-            : `${selectedLive.length} live divisions`,
-      }
+    ? periodReady
+      ? {
+          revenue: cur.sales,
+          orders: Math.round(cur.orders),
+          range: rangeText,
+        }
+      : {
+          revenue: selectedLive.reduce(
+            (sum, item) => sum + (item.data.grossSales ?? 0),
+            0,
+          ),
+          orders: selectedLive.reduce(
+            (sum, item) => sum + (item.data.completedOrders ?? 0),
+            0,
+          ),
+          range:
+            selectedLive.length === 1
+              ? `${selectedLive[0].data.start ?? ""} to ${selectedLive[0].data.end ?? ""}`
+              : `${selectedLive.length} live divisions`,
+        }
     : null;
+  const curAov = cur.orders > 0 ? cur.sales / cur.orders : 0;
+  const prevAov = prev && prev.orders > 0 ? prev.sales / prev.orders : null;
+  const changeFor = (index: number): string => {
+    if (!periodReady || !prev) return "";
+    if (index === 0) return percentChange(cur.sales, prev.sales);
+    if (index === 1) return percentChange(cur.orders, prev.orders);
+    if (index === 3) return percentChange(curAov, prevAov);
+    return "";
+  };
+  const detailInScope = detailParts.filter(
+    (p) => organization === "All Organizations" || p.name === organization,
+  );
   const liveValue = (index: number): string | null => {
-    const vehicleInScope =
-      detail &&
-      (organization === "All Organizations" ||
-        organization === "Vehicles Division");
-    if (vehicleInScope && detail) {
-      if (index === 2) return detail.activeCustomers.toLocaleString("en-PH");
-      if (index === 4 && detail.marginPct !== null)
-        return `${detail.marginPct.toFixed(1)}%`;
-      if (index === 5) return String(detail.lowStock);
+    if (detailInScope.length) {
+      if (index === 2)
+        return detailInScope
+          .reduce((sum, p) => sum + p.d.activeCustomers, 0)
+          .toLocaleString("en-PH");
+      if (index === 5)
+        return String(detailInScope.reduce((sum, p) => sum + p.d.lowStock, 0));
+      if (index === 4) {
+        const withMargin = detailInScope.filter((p) => p.d.marginPct !== null);
+        const weight = (p: (typeof withMargin)[number]) =>
+          divisions[p.key]?.grossSales ?? 0;
+        const total = withMargin.reduce((sum, p) => sum + weight(p), 0);
+        if (withMargin.length && total > 0)
+          return `${(withMargin.reduce((sum, p) => sum + (p.d.marginPct ?? 0) * weight(p), 0) / total).toFixed(1)}%`;
+      }
     }
     if (!totals) return null;
     if (index === 0) return formatCurrency(Math.round(totals.revenue));
@@ -646,18 +810,19 @@ const Page: React.FC = () => {
   };
   const metrics: Metric[] = metricDefinitions.map((definition, index) => {
     const live = liveValue(index);
+    const change = changeFor(index);
     return {
       ...definition,
       value: live ?? NO_DATA,
-      change: "",
-      positive: true,
+      change,
+      positive: !change.startsWith("−"),
       data: definition.values,
       hasData: live !== null,
       trend: live !== null ? trendFor(index) : [],
       caption:
         live !== null && totals
-          ? [2, 4, 5].includes(index) && selectedLive.length > 1
-            ? "Vehicles Division only"
+          ? [2, 4, 5].includes(index)
+            ? `Current${detailInScope.length < selectedLive.length ? ` · ${detailInScope.map((p) => p.label).join(" + ")} only` : ""}`
             : totals.range
           : "Not provided by any API yet",
     };
@@ -665,28 +830,112 @@ const Page: React.FC = () => {
   const organizations = divisionKeys.map((key) => {
     const meta = divisionMeta[key];
     const live = liveList.find((item) => item.key === key);
+    const orgSum =
+      live && live.data.monthly?.length
+        ? sumRange(seriesOf(live), win.start, win.end)
+        : null;
     return {
       name: meta.name,
       code: meta.code,
-      users: "—",
-      orders: live
-        ? (live.data.completedOrders ?? 0).toLocaleString("en-PH")
+      users: adminsLoaded
+        ? String(
+            staff.filter((member) => deptLabel(member.dept) === meta.name)
+              .length,
+          )
         : NO_DATA,
+      orders: live
+        ? (orgSum
+            ? Math.round(orgSum.orders)
+            : (live.data.completedOrders ?? 0)
+          ).toLocaleString("en-PH")
+        : NO_DATA,
+      units:
+        live?.data.unitsSold !== undefined
+          ? period === "All time"
+            ? live.data.unitsSold.toLocaleString("en-PH")
+            : "—"
+          : NO_DATA,
       revenue: live
-        ? formatCurrency(Math.round(live.data.grossSales ?? 0))
+        ? formatCurrency(
+            Math.round(orgSum ? orgSum.sales : (live.data.grossSales ?? 0)),
+          )
         : NO_DATA,
       status: live ? "Active" : NO_DATA,
     };
   });
 
-  const searchResults = useMemo(() => {
-    if (!query) return [];
-    return searchItems
-      .filter((item) =>
-        `${item.title} ${item.type}`.toLowerCase().includes(query),
+  const orgOf = (name: string): SearchItem["organization"] =>
+    organizationOptions.find(
+      (option): option is Exclude<OrganizationName, "All Organizations"> =>
+        option !== "All Organizations" && option === name,
+    );
+  // titles are values the tables also filter on, so picking a result
+  // leaves the matching row visible
+  const searchItems: SearchItem[] = query
+    ? [
+        ...organizations.map(
+          (item): SearchItem => ({
+            title: item.name,
+            keywords: item.code,
+            type: "Organization",
+            section: "Organizations",
+            organization: orgOf(item.name),
+          }),
+        ),
+        ...orders.map(
+          (item): SearchItem => ({
+            title: item.id,
+            keywords: `${item.customer} ${item.status}`,
+            type: "Order",
+            section: "Sales & Orders",
+            organization: orgOf(item.organization),
+          }),
+        ),
+        ...inventory.map(
+          (item): SearchItem => ({
+            title: item.item,
+            keywords: item.sku,
+            type: "Inventory",
+            section: "Inventory",
+            organization: orgOf(item.organization),
+          }),
+        ),
+        ...customers.map(
+          (item): SearchItem => ({
+            title: item.name,
+            keywords: item.email,
+            type: "Customer",
+            section: "Customers",
+            organization: orgOf(item.organization),
+          }),
+        ),
+        ...staff.map(
+          (item): SearchItem => ({
+            title: item.name,
+            keywords: item.email,
+            type: "Admin",
+            section: "Admin & Roles",
+            organization: orgOf(deptLabel(item.dept)),
+          }),
+        ),
+      ]
+    : [];
+  const searchResults = searchItems
+    .filter((item) =>
+      `${item.title} ${item.keywords ?? ""} ${item.type}`
+        .toLowerCase()
+        .includes(query),
+    )
+    .slice(0, 8);
+
+  const lowStockAlertItems = settings.lowStockAlerts
+    ? inventory.filter(
+        (item) =>
+          (organization === "All Organizations" ||
+            item.organization === organization) &&
+          /critical|low/i.test(item.status),
       )
-      .slice(0, 6);
-  }, [query]);
+    : [];
 
   const matchingMetrics = metrics.filter((metric) =>
     metric.label.toLowerCase().includes(query),
@@ -696,15 +945,17 @@ const Page: React.FC = () => {
       ? metrics
       : matchingMetrics;
 
-  const shareTotal = selectedLive.reduce(
-    (sum, item) => sum + (item.data.grossSales ?? 0),
-    0,
+  const shareSums = selectedLive.map((item) =>
+    periodReady
+      ? sumRange(seriesOf(item), win.start, win.end).sales
+      : (item.data.grossSales ?? 0),
   );
-  const liveShare = selectedLive.map((item) => ({
+  const shareTotal = shareSums.reduce((sum, value) => sum + value, 0);
+  const liveShare = selectedLive.map((item, i) => ({
     name: item.label,
     value:
       shareTotal > 0
-        ? Number((((item.data.grossSales ?? 0) / shareTotal) * 100).toFixed(1))
+        ? Number(((shareSums[i] / shareTotal) * 100).toFixed(1))
         : 0,
     color: item.color,
   }));
@@ -724,6 +975,16 @@ const Page: React.FC = () => {
         item.organization === organization) &&
       matchesQuery(item.id, item.customer, item.organization, item.status),
   );
+  const applianceLatestOrder = divisions.applianceDetail?.orders[0]?.date;
+  const ordersCutoffNote =
+    applianceLatestOrder &&
+    applianceSummary?.end &&
+    applianceLatestOrder < applianceSummary.end
+      ? `Appliances orders listed only up to ${applianceLatestOrder}; the summary covers through ${applianceSummary.end}.`
+      : "";
+  const cancelledOrders = visibleOrders.filter(
+    (item) => item.status === "Cancelled",
+  ).length;
   const visibleInventory = inventory.filter(
     (item) =>
       (organization === "All Organizations" ||
@@ -745,17 +1006,15 @@ const Page: React.FC = () => {
   const visibleStaff = staff.filter(
     (member) =>
       (organization === "All Organizations" ||
-        member.organization === organization) &&
-      (departmentFilter === "All departments" ||
-        member.department === departmentFilter) &&
+        deptLabel(member.dept) === organization) &&
       (staffStatusFilter === "All statuses" ||
-        member.status === staffStatusFilter) &&
+        statusOf(member) === staffStatusFilter) &&
       matchesQuery(
         member.name,
         member.email,
-        member.organization,
-        member.department,
-        member.role,
+        deptLabel(member.dept),
+        roleOf(member.dept),
+        statusOf(member),
         member.id,
       ),
   );
@@ -763,19 +1022,89 @@ const Page: React.FC = () => {
     matchesQuery(item.action, item.user, item.target, item.type),
   );
 
-  const updateStaff = (
+  const changeAdmin = async (
     id: string,
-    field: "department" | "role",
-    value: Department | StaffRole,
-  ): void => {
-    setStaff((currentStaff) =>
-      currentStaff.map((member) =>
-        member.id === id
-          ? ({ ...member, [field]: value } as StaffMember)
-          : member,
-      ),
+    patch: { dept?: AdminDept; status?: "verified" | "unverified" },
+    done: string,
+  ): Promise<void> => {
+    setSavingId(id);
+    try {
+      const res = await fetch(`/api/v1/superadmin/admins/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.admins) {
+        setStaff(data.admins);
+        setNotice(done);
+      } else {
+        setNotice(data?.message ?? "Could not update this admin.");
+      }
+    } catch {
+      setNotice("Could not reach the server.");
+    } finally {
+      setSavingId(null);
+    }
+  };
+  const isSelf = (member: StaffMember): boolean =>
+    !!me?.email && member.email.toLowerCase() === me.email.toLowerCase();
+  const orgSelect = (member: StaffMember) => (
+    <select
+      aria-label={`Organization for ${member.name}`}
+      value={member.dept}
+      disabled={isSelf(member) || savingId === member.id}
+      title={isSelf(member) ? "You can't change your own access" : undefined}
+      onChange={(event) => {
+        const dept = event.target.value as AdminDept;
+        changeAdmin(
+          member.id,
+          { dept },
+          `${member.name} is now ${deptLabel(dept)}.`,
+        );
+      }}
+      className="h-9 w-full min-w-44 rounded-lg border border-input bg-background px-2 text-xs disabled:opacity-60"
+    >
+      {deptOptions.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  );
+  const accessButton = (member: StaffMember) => {
+    const active = member.status === "verified";
+    const self = isSelf(member);
+    const needsOrg = !active && member.dept === "none";
+    return (
+      <button
+        type="button"
+        disabled={self || needsOrg || savingId === member.id}
+        title={
+          self
+            ? "You can't change your own access"
+            : needsOrg
+              ? "Assign an organization first"
+              : undefined
+        }
+        onClick={() =>
+          changeAdmin(
+            member.id,
+            { status: active ? "unverified" : "verified" },
+            active
+              ? `Access revoked for ${member.name}.`
+              : `${member.name} approved.`,
+          )
+        }
+        className={`rounded-lg border px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 ${
+          active
+            ? "border-destructive/40 text-destructive hover:bg-destructive/10"
+            : "border-primary/40 text-primary hover:bg-primary/10"
+        }`}
+      >
+        {active ? "Revoke access" : "Approve"}
+      </button>
     );
-    setNotice("Staff assignment updated in mock data.");
   };
 
   const selectSearchResult = (result: SearchItem): void => {
@@ -788,7 +1117,7 @@ const Page: React.FC = () => {
 
   const downloadCsv = (fileName: string, rows: object[]): void => {
     if (!rows.length) {
-      setNotice("There is no mock data to export for this view.");
+      setNotice("There is no data to export for this view.");
       return;
     }
     const headers = Object.keys(rows[0]);
@@ -814,51 +1143,39 @@ const Page: React.FC = () => {
   };
 
   const exportCurrentView = (): void => {
-    if (activeSection === "Staff & Roles") {
+    if (activeSection === "Admin & Roles") {
       downloadCsv(
-        "szkc-staff-and-roles-mock-data.csv",
-        visibleStaff.map(
-          ({
-            id,
-            name,
-            email,
-            organization: org,
-            department,
-            role,
-            status,
-            lastActive,
-          }) => ({
-            id,
-            name,
-            email,
-            organization: org,
-            department,
-            role,
-            status,
-            lastActive,
-          }),
-        ),
+        "szkc-admins-and-roles.csv",
+        visibleStaff.map(({ id, name, email, dept, status, added }) => ({
+          id,
+          name,
+          email,
+          organization: deptLabel(dept),
+          role: roleOf(dept),
+          status: status === "verified" ? "Active" : "No access",
+          added,
+        })),
       );
       return;
     }
     if (activeSection === "Organizations") {
-      downloadCsv("szkc-organizations-mock-data.csv", visibleOrganizations);
+      downloadCsv("szkc-organizations.csv", visibleOrganizations);
       return;
     }
     if (activeSection === "Sales & Orders") {
-      downloadCsv("szkc-orders-mock-data.csv", visibleOrders);
+      downloadCsv("szkc-orders.csv", visibleOrders);
       return;
     }
     if (activeSection === "Inventory") {
-      downloadCsv("szkc-inventory-mock-data.csv", visibleInventory);
+      downloadCsv("szkc-inventory.csv", visibleInventory);
       return;
     }
     if (activeSection === "Customers") {
-      downloadCsv("szkc-customers-mock-data.csv", visibleCustomers);
+      downloadCsv("szkc-customers.csv", visibleCustomers);
       return;
     }
     downloadCsv(
-      "szkc-dashboard-mock-data.csv",
+      "szkc-dashboard.csv",
       metrics.map(({ label, value, change }) => ({
         metric: label,
         value,
@@ -886,21 +1203,19 @@ const Page: React.FC = () => {
     Overview: `Here's what's happening across ${organization === "All Organizations" ? "SZKC Industry" : organization} today.`,
     Organizations:
       "Manage organization workspaces and review their performance.",
-    "Sales & Orders": "Review mock orders across every organization.",
+    "Sales & Orders": "Review recent orders across every organization.",
     Inventory: "Monitor stock levels and replenishment needs.",
     Customers: "Review customer accounts and purchasing activity.",
-    "Staff & Roles":
-      "View organization users and manage department and role assignments.",
-    Reports: "Review revenue summaries and export mock reports.",
+    "Admin & Roles":
+      "Approve admin accounts, assign each to an organization, and revoke access.",
+    Reports: "Review revenue summaries and export reports.",
     "Activity Log": "Review recent administrative and organization events.",
-    Settings: "Manage organization-wide preferences for this prototype.",
-    "Design System":
-      "Preview the shadcn theme tokens used across the dashboard.",
+    Settings: "Manage appearance and workspace preferences.",
   };
 
   return (
     <div
-      className={`${darkMode ? "dark" : ""} min-h-screen bg-background text-foreground`}
+      className="min-h-screen bg-background text-foreground"
       onClick={closeMenus}
     >
       <div className="flex min-h-screen">
@@ -957,15 +1272,6 @@ const Page: React.FC = () => {
                 )}
               </button>
             ))}
-            <button
-              type="button"
-              title={sidebarCollapsed ? "Design System" : undefined}
-              onClick={() => navigateTo("Design System")}
-              className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-xs ${activeSection === "Design System" ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground" : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60"}`}
-            >
-              <span className="w-4 text-center">☷</span>
-              {!sidebarCollapsed && "Design System"}
-            </button>
           </nav>
           <div className="mt-auto space-y-3 pt-6">
             <button
@@ -981,18 +1287,15 @@ const Page: React.FC = () => {
               {!sidebarCollapsed && "Collapse sidebar"}
             </button>
             {!sidebarCollapsed && (
-              <button
-                type="button"
-                onClick={() =>
-                  setNotice("Admin support contact: support@szkc.com")
-                }
-                className="w-full rounded-lg border border-sidebar-border bg-sidebar-accent/50 p-3 text-left"
+              <a
+                href="mailto:support@szkc.com"
+                className="block w-full rounded-lg border border-sidebar-border bg-sidebar-accent/50 p-3 text-left"
               >
                 <p className="text-xs font-semibold">Need help?</p>
                 <p className="mt-1 text-[10px] text-sidebar-foreground/60">
-                  Visit admin support
+                  Email admin support
                 </p>
-              </button>
+              </a>
             )}
           </div>
         </aside>
@@ -1029,7 +1332,7 @@ const Page: React.FC = () => {
                     {searchResults.length ? (
                       searchResults.map((result) => (
                         <button
-                          key={result.title}
+                          key={`${result.type}-${result.title}`}
                           type="button"
                           onClick={() => selectSearchResult(result)}
                           className="flex w-full items-start justify-between gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-accent"
@@ -1044,7 +1347,7 @@ const Page: React.FC = () => {
                       ))
                     ) : (
                       <p className="px-3 py-3 text-xs text-muted-foreground">
-                        No mock records match “{search}”.
+                        No records match “{search}”.
                       </p>
                     )}
                   </div>
@@ -1138,14 +1441,47 @@ const Page: React.FC = () => {
                   className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-border text-sm hover:bg-accent"
                 >
                   ♧
-                  <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-destructive" />
+                  {lowStockAlertItems.length > 0 && (
+                    <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-destructive" />
+                  )}
                 </button>
                 {notificationsOpen && (
                   <div className="absolute right-0 top-10 z-40 w-64 rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-lg">
                     <p className="text-sm font-semibold">Notifications</p>
-                    <p className="mt-3 text-xs text-muted-foreground">
-                      No data
-                    </p>
+                    {lowStockAlertItems.length ? (
+                      <>
+                        <ul className="mt-3 space-y-2">
+                          {lowStockAlertItems.slice(0, 5).map((item) => (
+                            <li
+                              key={`${item.organization}-${item.sku}`}
+                              className="text-xs"
+                            >
+                              <span className="font-medium">{item.item}</span>
+                              <span className="block text-[10px] text-muted-foreground">
+                                {item.status} · {item.stock} left ·{" "}
+                                {item.organization}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNotificationsOpen(false);
+                            navigateTo("Inventory");
+                          }}
+                          className="mt-3 text-xs font-medium text-primary hover:underline"
+                        >
+                          View all {lowStockAlertItems.length} in Inventory
+                        </button>
+                      </>
+                    ) : (
+                      <p className="mt-3 text-xs text-muted-foreground">
+                        {settings.lowStockAlerts
+                          ? "No alerts right now."
+                          : "Low-stock alerts are turned off in Settings."}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -1155,11 +1491,12 @@ const Page: React.FC = () => {
                 aria-label="Toggle dark mode"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setTheme((theme) => theme === "light" ? "dark" : "light");
+                  setTheme(resolvedTheme === "dark" ? "light" : "dark");
                 }}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border text-sm hover:bg-accent"
               >
-                {theme === "light" ? "☀" : "◐"}
+                <span className="dark:hidden">☾</span>
+                <span className="hidden dark:inline">☀</span>
               </button>
               <div className="flex shrink-0 items-center gap-2 pl-1">
                 <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
@@ -1193,13 +1530,6 @@ const Page: React.FC = () => {
                   {item.label}
                 </button>
               ))}
-              <button
-                type="button"
-                onClick={() => navigateTo("Design System")}
-                className={`shrink-0 rounded-md px-2.5 py-1.5 text-[11px] ${activeSection === "Design System" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
-              >
-                Design System
-              </button>
             </div>
             <div className="flex gap-2 overflow-x-auto px-3 pb-2 sm:hidden">
               <select
@@ -1276,7 +1606,10 @@ const Page: React.FC = () => {
                 {activeSection === "Overview" ? "Live overview" : activeSection}{" "}
                 · {organization}
               </span>
-              <span>{notice || `Updated just now · ${period}`}</span>
+              <span>
+                {notice ||
+                  `${refreshing ? "Refreshing…" : updatedAt ? `Updated ${updatedLabel}` : "Updated just now"} · ${period}`}
+              </span>
             </div>
 
             {activeSection === "Overview" && (
@@ -1285,23 +1618,31 @@ const Page: React.FC = () => {
                   className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6 xl:gap-3"
                   aria-label="Key performance indicators"
                 >
-                  {visibleMetrics.map((metric) => (
-                    <MetricCard key={metric.label} metric={metric} />
-                  ))}
+                  {loading
+                    ? metricDefinitions.map((definition) => (
+                        <Skeleton key={definition.label} className="h-32" />
+                      ))
+                    : visibleMetrics.map((metric) => (
+                        <MetricCard key={metric.label} metric={metric} />
+                      ))}
                 </section>
                 <section
                   className="mt-3 grid grid-cols-1 gap-3 xl:grid-cols-[1.65fr_1fr]"
                   aria-label="Revenue analytics"
                 >
-                  {isDataExist && (
+                  {loading && <Skeleton className="h-80" />}
+                  {!loading && isDataExist && (
                     <Graph
                       data={salesData}
                       monthly={monthlyData}
                       series={chartSeries}
                       note={chartNote}
+                      subtitle={chartSubtitle}
                     />
                   )}
-                  {isDataExist ? (
+                  {loading ? (
+                    <Skeleton className="h-80" />
+                  ) : isDataExist ? (
                     <article className="min-w-0 rounded-xl border border-border bg-card p-4 shadow-sm sm:p-5">
                       <div>
                         <h2 className="text-sm font-semibold">Revenue share</h2>
@@ -1385,6 +1726,7 @@ const Page: React.FC = () => {
                           "Org ID",
                           "Users",
                           "Orders",
+                          "Units sold",
                           "Revenue",
                           "Status",
                           "",
@@ -1404,6 +1746,7 @@ const Page: React.FC = () => {
                           </td>
                           <td className="px-4 py-3">{item.users}</td>
                           <td className="px-4 py-3">{item.orders}</td>
+                          <td className="px-4 py-3">{item.units}</td>
                           <td className="px-4 py-3 font-medium">
                             {item.revenue}
                           </td>
@@ -1438,10 +1781,29 @@ const Page: React.FC = () => {
               (visibleOrders.length ? (
                 <section className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
                   <div className="border-b border-border p-4 sm:p-5">
-                    <h2 className="text-sm font-semibold">Sales & Orders</h2>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Recent mock orders across the selected organization.
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold">
+                          Sales & Orders
+                        </h2>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Recent orders across the selected organization.
+                        </p>
+                        {ordersCutoffNote && (
+                          <p className="mt-1 text-[10px] text-chart-3">
+                            {ordersCutoffNote}
+                          </p>
+                        )}
+                      </div>
+                      <span className="rounded-full bg-muted px-2.5 py-1 text-[10px] font-semibold text-muted-foreground">
+                        {cancelledOrders} cancelled of {visibleOrders.length} (
+                        {(
+                          (cancelledOrders / visibleOrders.length) *
+                          100
+                        ).toFixed(1)}
+                        %)
+                      </span>
+                    </div>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full min-w-[720px] text-left text-xs">
@@ -1506,8 +1868,17 @@ const Page: React.FC = () => {
                     Appliances · top products by sales
                   </h2>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Live from the Appliances sales summary. Individual orders
-                    are not provided yet.
+                    Live from the Appliances sales summary
+                    {applianceSummary?.branchId
+                      ? ` · ${applianceSummary.branchId}`
+                      : ""}
+                    {applianceSummary?.currency
+                      ? ` · ${applianceSummary.currency}`
+                      : ""}
+                    {applianceSummary?.unitsSold !== undefined
+                      ? ` · ${applianceSummary.unitsSold.toLocaleString("en-PH")} units sold`
+                      : ""}
+                    .
                   </p>
                 </div>
                 <div className="overflow-x-auto">
@@ -1648,7 +2019,7 @@ const Page: React.FC = () => {
                             "Organization",
                             "Orders",
                             "Lifetime value",
-                            "Status",
+                            "Status / last order",
                           ].map((label) => (
                             <th key={label} className="px-4 py-3 font-medium">
                               {label}
@@ -1659,7 +2030,7 @@ const Page: React.FC = () => {
                       <tbody>
                         {visibleCustomers.map((item) => (
                           <tr
-                            key={item.name}
+                            key={`${item.organization}-${item.email}`}
                             className="border-t border-border"
                           >
                             <td className="px-4 py-3">
@@ -1693,111 +2064,73 @@ const Page: React.FC = () => {
                 />
               ))}
 
-            {activeSection === "Staff & Roles" &&
-              (visibleStaff.length ? (
+            {activeSection === "Admin & Roles" &&
+              (adminsLoaded ? (
                 <section className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
                   <div className="flex flex-col gap-4 border-b border-border p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
                     <div>
-                      <h2 className="text-sm font-semibold">Staff & Roles</h2>
+                      <h2 className="text-sm font-semibold">Admin & Roles</h2>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        Assign each mock user to a department and role. Updates
-                        are held in local page state.
+                        Approve new admins, choose which organization each one
+                        manages, and revoke access when needed. Changes save
+                        right away.
                       </p>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <select
-                        aria-label="Filter by department"
-                        value={departmentFilter}
-                        onChange={(event) =>
-                          setDepartmentFilter(
-                            event.target.value as
-                              | "All departments"
-                              | Department,
-                          )
-                        }
-                        className="rounded-lg border border-border bg-background px-3 py-2 text-xs"
-                      >
-                        <option>All departments</option>
-                        {departments.map((department) => (
-                          <option key={department} value={department}>
-                            {department}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        aria-label="Filter by status"
-                        value={staffStatusFilter}
-                        onChange={(event) =>
-                          setStaffStatusFilter(
-                            event.target.value as "All statuses" | StaffStatus,
-                          )
-                        }
-                        className="rounded-lg border border-border bg-background px-3 py-2 text-xs"
-                      >
-                        <option>All statuses</option>
-                        <option>Active</option>
-                        <option>Invited</option>
-                        <option>Suspended</option>
-                      </select>
-                    </div>
+                    <select
+                      aria-label="Filter by status"
+                      value={staffStatusFilter}
+                      onChange={(event) =>
+                        setStaffStatusFilter(
+                          event.target.value as "All statuses" | StaffStatus,
+                        )
+                      }
+                      className="h-9 rounded-lg border border-input bg-background px-3 text-xs"
+                    >
+                      <option>All statuses</option>
+                      <option>Active</option>
+                      <option>No access</option>
+                    </select>
                   </div>
-                  <div className="grid grid-cols-2 gap-3 border-b border-border p-4 sm:grid-cols-4">
-                    <div className="rounded-lg bg-muted/50 p-3">
-                      <p className="text-[10px] text-muted-foreground">
-                        Total users
-                      </p>
-                      <p className="mt-1 text-lg font-semibold">
-                        {visibleStaff.length}
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-muted/50 p-3">
-                      <p className="text-[10px] text-muted-foreground">
-                        Active
-                      </p>
-                      <p className="mt-1 text-lg font-semibold">
-                        {
-                          visibleStaff.filter(
-                            (member) => member.status === "Active",
-                          ).length
-                        }
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-muted/50 p-3">
-                      <p className="text-[10px] text-muted-foreground">
-                        Invited
-                      </p>
-                      <p className="mt-1 text-lg font-semibold">
-                        {
-                          visibleStaff.filter(
-                            (member) => member.status === "Invited",
-                          ).length
-                        }
-                      </p>
-                    </div>
-                    <div className="rounded-lg bg-muted/50 p-3">
-                      <p className="text-[10px] text-muted-foreground">
-                        Departments
-                      </p>
-                      <p className="mt-1 text-lg font-semibold">
-                        {
-                          new Set(
-                            visibleStaff.map((member) => member.department),
-                          ).size
-                        }
-                      </p>
-                    </div>
+                  <div className="grid grid-cols-2 gap-3 border-b border-border p-4 sm:grid-cols-4 sm:p-5">
+                    {[
+                      ["Total admins", visibleStaff.length],
+                      [
+                        "Active",
+                        visibleStaff.filter(
+                          (member) => member.status === "verified",
+                        ).length,
+                      ],
+                      [
+                        "No access",
+                        visibleStaff.filter(
+                          (member) => member.status !== "verified",
+                        ).length,
+                      ],
+                      [
+                        "Super admins",
+                        visibleStaff.filter((member) => member.dept === "super")
+                          .length,
+                      ],
+                    ].map(([label, value]) => (
+                      <div key={label} className="rounded-lg bg-muted/50 p-3">
+                        <p className="text-[10px] text-muted-foreground">
+                          {label}
+                        </p>
+                        <p className="mt-1 text-lg font-semibold">{value}</p>
+                      </div>
+                    ))}
                   </div>
                   <div className="hidden overflow-x-auto md:block">
-                    <table className="w-full min-w-[1040px] text-left text-xs">
+                    <table className="w-full min-w-[920px] text-left text-xs">
                       <thead className="bg-muted/60 text-muted-foreground">
                         <tr>
                           {[
-                            "User",
+                            "Admin",
                             "Organization",
-                            "Department",
                             "Role",
                             "Status",
-                            "Last active",
+                            "Added",
+                            "Access",
                           ].map((label) => (
                             <th key={label} className="px-4 py-3 font-medium">
                               {label}
@@ -1812,166 +2145,95 @@ const Page: React.FC = () => {
                             className="border-t border-border"
                           >
                             <td className="px-4 py-3">
-                              <div className="flex items-center gap-2.5">
-                                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-[10px] font-semibold text-primary">
-                                  {member.name
-                                    .split(" ")
-                                    .map((part) => part[0])
-                                    .join("")}
-                                </span>
-                                <span>
-                                  <span className="block font-medium">
-                                    {member.name}
-                                  </span>
-                                  <span className="mt-0.5 block text-[10px] text-muted-foreground">
-                                    {member.email} · {member.id}
-                                  </span>
-                                </span>
+                              <div className="flex items-center gap-3">
+                                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
+                                  {(member.name || member.email)
+                                    .charAt(0)
+                                    .toUpperCase()}
+                                </div>
+                                <div>
+                                  <p className="font-medium">
+                                    {member.name || "—"}
+                                    {isSelf(member) && (
+                                      <span className="ml-2 text-[10px] text-muted-foreground">
+                                        (you)
+                                      </span>
+                                    )}
+                                  </p>
+                                  <p className="text-[10px] text-muted-foreground">
+                                    {member.email}
+                                  </p>
+                                </div>
                               </div>
                             </td>
-                            <td className="px-4 py-3">{member.organization}</td>
+                            <td className="px-4 py-3">{orgSelect(member)}</td>
                             <td className="px-4 py-3">
-                              <select
-                                aria-label={`Department for ${member.name}`}
-                                value={member.department}
-                                onChange={(event) =>
-                                  updateStaff(
-                                    member.id,
-                                    "department",
-                                    event.target.value as Department,
-                                  )
-                                }
-                                className="max-w-40 rounded-md border border-border bg-background px-2 py-1.5 text-xs"
-                              >
-                                {departments.map((department) => (
-                                  <option key={department} value={department}>
-                                    {department}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="px-4 py-3">
-                              <select
-                                aria-label={`Role for ${member.name}`}
-                                value={member.role}
-                                onChange={(event) =>
-                                  updateStaff(
-                                    member.id,
-                                    "role",
-                                    event.target.value as StaffRole,
-                                  )
-                                }
-                                className="max-w-44 rounded-md border border-border bg-background px-2 py-1.5 text-xs"
-                              >
-                                {roles.map((role) => (
-                                  <option key={role} value={role}>
-                                    {role}
-                                  </option>
-                                ))}
-                              </select>
+                              {roleOf(member.dept)}
                             </td>
                             <td className="px-4 py-3">
                               <span
-                                className={`rounded-full px-2 py-1 text-[10px] ${statusStyle(member.status)}`}
+                                className={`rounded-full px-2 py-1 text-[10px] ${statusStyle(statusOf(member))}`}
                               >
-                                {member.status}
+                                {statusOf(member)}
                               </span>
                             </td>
                             <td className="px-4 py-3 text-muted-foreground">
-                              {member.lastActive}
+                              {member.added}
+                            </td>
+                            <td className="px-4 py-3">
+                              {accessButton(member)}
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
-                  <div className="space-y-3 p-3 md:hidden">
+                  <div className="space-y-3 p-4 md:hidden">
                     {visibleStaff.map((member) => (
                       <article
                         key={member.id}
-                        className="rounded-xl border border-border p-3"
+                        className="rounded-lg border border-border p-3"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
-                            <span className="flex h-9 w-9 items-center justify-center rounded-full bg-accent text-[10px] font-semibold text-primary">
-                              {member.name
-                                .split(" ")
-                                .map((part) => part[0])
-                                .join("")}
-                            </span>
-                            <div>
-                              <p className="text-xs font-semibold">
-                                {member.name}
-                              </p>
-                              <p className="mt-0.5 text-[10px] text-muted-foreground">
-                                {member.email}
-                              </p>
-                            </div>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold">
+                              {member.name || "—"}
+                              {isSelf(member) && (
+                                <span className="ml-2 text-[10px] font-normal text-muted-foreground">
+                                  (you)
+                                </span>
+                              )}
+                            </p>
+                            <p className="truncate text-[10px] text-muted-foreground">
+                              {member.email}
+                            </p>
                           </div>
                           <span
-                            className={`rounded-full px-2 py-1 text-[10px] ${statusStyle(member.status)}`}
+                            className={`shrink-0 rounded-full px-2 py-1 text-[10px] ${statusStyle(statusOf(member))}`}
                           >
-                            {member.status}
+                            {statusOf(member)}
                           </span>
                         </div>
-                        <p className="mt-3 text-[10px] text-muted-foreground">
-                          {member.organization} · {member.lastActive}
+                        <p className="mt-2 text-[10px] text-muted-foreground">
+                          {roleOf(member.dept)} · added {member.added}
                         </p>
-                        <div className="mt-3 grid grid-cols-2 gap-2">
-                          <label className="space-y-1 text-[10px] text-muted-foreground">
-                            Department
-                            <select
-                              aria-label={`Department for ${member.name}`}
-                              value={member.department}
-                              onChange={(event) =>
-                                updateStaff(
-                                  member.id,
-                                  "department",
-                                  event.target.value as Department,
-                                )
-                              }
-                              className="w-full rounded-md border border-border bg-background px-2 py-2 text-xs text-foreground"
-                            >
-                              {departments.map((department) => (
-                                <option key={department} value={department}>
-                                  {department}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="space-y-1 text-[10px] text-muted-foreground">
-                            Role
-                            <select
-                              aria-label={`Role for ${member.name}`}
-                              value={member.role}
-                              onChange={(event) =>
-                                updateStaff(
-                                  member.id,
-                                  "role",
-                                  event.target.value as StaffRole,
-                                )
-                              }
-                              className="w-full rounded-md border border-border bg-background px-2 py-2 text-xs text-foreground"
-                            >
-                              {roles.map((role) => (
-                                <option key={role} value={role}>
-                                  {role}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
+                        <div className="mt-3 flex items-center gap-2">
+                          <div className="min-w-0 flex-1">
+                            {orgSelect(member)}
+                          </div>
+                          {accessButton(member)}
                         </div>
                       </article>
                     ))}
                   </div>
                   {visibleStaff.length === 0 && (
                     <p className="p-8 text-center text-sm text-muted-foreground">
-                      No users match these filters.
+                      No admins match these filters.
                     </p>
                   )}
                 </section>
               ) : (
-                <NoData title="Staff & Roles" note="No staff data yet." />
+                <NoData title="Admin & Roles" note="No admin data yet." />
               ))}
 
             {activeSection === "Reports" && (
@@ -1989,7 +2251,9 @@ const Page: React.FC = () => {
                         {metric.value}
                       </p>
                       <p className="mt-1 text-[10px] text-chart-2">
-                        {metric.change} vs previous period
+                        {metric.change
+                          ? `${metric.change} vs previous period`
+                          : "Current snapshot"}
                       </p>
                     </div>
                   ))}
@@ -2058,7 +2322,7 @@ const Page: React.FC = () => {
                   <div className="border-b border-border p-4 sm:p-5">
                     <h2 className="text-sm font-semibold">Activity log</h2>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Recent mock events across the admin workspace.
+                      Recent events across the organizations.
                     </p>
                   </div>
                   <div className="divide-y divide-border">
@@ -2098,15 +2362,8 @@ const Page: React.FC = () => {
                     Organization preferences
                   </h2>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Prototype settings apply only to this page session.
+                    Most settings here apply only until the page reloads.
                   </p>
-                  <label className="mt-5 block space-y-1.5 text-xs font-medium">
-                    Workspace name
-                    <input
-                      defaultValue="SZKC Industry"
-                      className="h-10 w-full rounded-lg border border-input bg-background px-3 text-sm font-normal outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    />
-                  </label>
                   <label className="mt-4 block space-y-1.5 text-xs font-medium">
                     Default organization
                     <select
@@ -2123,111 +2380,70 @@ const Page: React.FC = () => {
                       ))}
                     </select>
                   </label>
+                  <div className="mt-4 space-y-1.5 text-xs font-medium">
+                    <p>Appearance</p>
+                    <div
+                      role="group"
+                      aria-label="Appearance"
+                      className="grid grid-cols-3 gap-2"
+                    >
+                      {(["light", "dark", "system"] as const).map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          aria-pressed={mounted && theme === option}
+                          onClick={() => setTheme(option)}
+                          className={`h-10 rounded-lg border text-sm font-normal capitalize ${
+                            mounted && theme === option
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-input bg-background hover:bg-accent"
+                          }`}
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="mt-4 grid grid-cols-5 gap-2">
+                    {[
+                      ["Primary", "bg-primary text-primary-foreground"],
+                      ["Secondary", "bg-secondary text-secondary-foreground"],
+                      ["Muted", "bg-muted text-muted-foreground"],
+                      ["Accent", "bg-accent text-accent-foreground"],
+                      ["Alert", "bg-destructive text-background"],
+                    ].map(([name, style]) => (
+                      <div
+                        key={name}
+                        className={`flex h-12 items-end rounded-lg border border-border p-1.5 text-[9px] font-medium ${style}`}
+                      >
+                        {name}
+                      </div>
+                    ))}
+                  </div>
                   <p className="mt-4 text-[10px] text-muted-foreground">
-                    Changes to the workspace name are visual only in this
-                    mockup.
+                    Appearance is remembered on this device. Default
+                    organization applies until the page reloads.
                   </p>
                 </article>
                 <article className="rounded-xl border border-border bg-card p-4 shadow-sm sm:p-5">
                   <h2 className="text-sm font-semibold">Notifications</h2>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Choose which sample updates appear in your workspace.
+                    Show low-stock alerts in the notification bell. Applies until the page reloads.
                   </p>
                   <div className="mt-4 space-y-4">
-                    {(
-                      [
-                        ["dailyDigest", "Daily operations digest"],
-                        ["lowStockAlerts", "Low-stock alerts"],
-                        ["securityAlerts", "Security and access alerts"],
-                        ["weeklyReport", "Weekly performance report"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <label
-                        key={key}
-                        className="flex items-center justify-between gap-4 text-xs"
-                      >
-                        <span>{label}</span>
-                        <input
-                          type="checkbox"
-                          checked={settings[key]}
-                          onChange={(event) =>
-                            setSettings((current) => ({
-                              ...current,
-                              [key]: event.target.checked,
-                            }))
-                          }
-                          className="h-4 w-4 accent-primary"
-                        />
-                      </label>
-                    ))}
+                    <label className="flex items-center justify-between gap-4 text-xs">
+                      <span>Low-stock alerts</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.lowStockAlerts}
+                        onChange={(event) =>
+                          setSettings({ lowStockAlerts: event.target.checked })
+                        }
+                        className="h-4 w-4 accent-primary"
+                      />
+                    </label>
                   </div>
                 </article>
-              </section>
-            )}
-
-            {activeSection === "Design System" && (
-              <section className="rounded-xl border border-border bg-card p-4 shadow-sm sm:p-6">
-                <h2 className="text-sm font-semibold">Theme tokens</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Color swatches use shadcn semantic tokens so they follow the
-                  active theme.
-                </p>
-                <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                  {[
-                    {
-                      name: "Background",
-                      style: "bg-background text-foreground border-border",
-                    },
-                    {
-                      name: "Foreground",
-                      style: "bg-foreground text-background",
-                    },
-                    {
-                      name: "Primary",
-                      style: "bg-primary text-primary-foreground",
-                    },
-                    {
-                      name: "Secondary",
-                      style: "bg-secondary text-secondary-foreground",
-                    },
-                    { name: "Muted", style: "bg-muted text-muted-foreground" },
-                    {
-                      name: "Accent",
-                      style: "bg-accent text-accent-foreground",
-                    },
-                    {
-                      name: "Destructive",
-                      style: "bg-destructive text-background",
-                    },
-                    {
-                      name: "Card",
-                      style: "bg-card text-card-foreground border-border",
-                    },
-                    {
-                      name: "Sidebar",
-                      style:
-                        "dark bg-sidebar text-sidebar-foreground border-sidebar-border",
-                    },
-                  ].map((token) => (
-                    <div
-                      key={token.name}
-                      className={`flex min-h-20 items-end rounded-xl border p-3 text-xs font-medium ${token.style}`}
-                    >
-                      {token.name}
-                    </div>
-                  ))}
-                </div>
-                <div className="mt-6 rounded-xl border border-border p-4">
-                  <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-primary">
-                    Typography
-                  </p>
-                  <p className="mt-2 text-2xl font-semibold tracking-tight">
-                    Operations, in focus.
-                  </p>
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    Geist Sans · clear, compact, and readable across devices.
-                  </p>
-                </div>
               </section>
             )}
           </div>
@@ -2278,7 +2494,9 @@ const Page: React.FC = () => {
                   </p>
                   <p className="mt-1 text-lg font-semibold">{metric.value}</p>
                   <p className="mt-1 text-[10px] text-chart-2">
-                    {metric.change} vs previous period
+                    {metric.change
+                      ? `${metric.change} vs previous period`
+                      : "Current snapshot"}
                   </p>
                 </div>
               ))}
@@ -2295,7 +2513,7 @@ const Page: React.FC = () => {
               }}
               className="mt-5 w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground hover:opacity-90"
             >
-              Download current mock data CSV
+              Download current data CSV
             </button>
           </section>
         </div>

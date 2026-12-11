@@ -5,7 +5,7 @@ const Q: Record<string, string> = {
   products: "vehicle_products?order=name",
   customers: "vehicle_customer_stats?order=total_spend.desc",
   orders:
-    "vehicle_orders?select=*,vehicle_customers(name),vehicle_products(name,category),vehicle_staff(name)&order=ordered_at.desc&limit=1000",
+    "vehicle_orders?select=*,vehicle_customers(name,email,phone),vehicle_products(name,category),vehicle_staff(name)&order=ordered_at.desc&limit=1000",
   staff: "vehicle_staff_stats?order=name",
   inventory: "vehicle_inventory?order=added_at.desc&limit=1000",
   settings: "vehicle_settings?order=key",

@@ -43,6 +43,7 @@ import {
   Wrench,
   X,
   Clock,
+  Truck,
   CircleAlert,
   CheckCircle2,
   MapPin,
@@ -70,6 +71,7 @@ import {
   TODAY,
   type Customer,
   type Order,
+  journeySteps,
 } from "./helpers";
 import { useVehicleData } from "./use-vehicle-data";
 
@@ -206,16 +208,16 @@ function Dashboard() {
   );
   const customers: Customer[] = useMemo(() => {
     const stats = new Map<string, any>(
-      data.customerStats.map((c) => [String(c.name), c]),
+      data.customerStats.map((c) => [String(c.id), c]),
     );
     const seen = new Map<string, Customer>();
     orders.forEach((o) => {
       if (seen.has(o.customerId)) return;
-      const s = stats.get(o.customer);
+      const s = stats.get(o.customerId);
       seen.set(o.customerId, {
         id: o.customerId,
         name: o.customer,
-        contact: s?.phone ?? "—",
+        contact: [s?.email, s?.phone].filter(Boolean).join(" · ") || "—",
         city: s?.city ?? o.city,
         segment: s?.segment ?? "New",
       });
@@ -317,7 +319,15 @@ function Dashboard() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const start = rangeStart(range, customStart);
+  const start =
+    range === "All" && orders.length
+      ? new Date(
+          orders.reduce(
+            (min, o) => (o.date && o.date < min ? o.date : min),
+            "9999-12-31",
+          ) + "T00:00:00",
+        )
+      : rangeStart(range === "All" ? "12M" : range, customStart);
   const end = range === "Custom" ? new Date(customEnd + "T23:59:59") : TODAY;
   const inRange = (date: string) =>
     new Date(date + "T12:00:00") >= start &&
@@ -335,6 +345,8 @@ function Dashboard() {
   );
   const closed = sales(scoped);
   const revenue = sum(closed);
+  const approved = scoped.filter((o) => o.status === "Approved");
+  const approvedValue = sum(approved);
   const finance = closed.filter((o) => o.payment === "Financed");
   const financeRate = closed.length
     ? (finance.length / closed.length) * 100
@@ -452,6 +464,7 @@ function Dashboard() {
         <span className="customer-cell">
           <Avatar name={o.customer} />
           {o.customer}
+          {o.channel === "Online" && <span className="online-tag">Online</span>}
         </span>
       ),
     },
@@ -910,18 +923,25 @@ function Dashboard() {
           {!["Settings", "Design System"].includes(screen) && (
             <div className="date-toolbar">
               <div className="range-group">
-                {["Today", "7D", "30D", "90D", "YTD", "12M", "Custom"].map(
-                  (r) => (
-                    <button
-                      className={range === r ? "selected" : ""}
-                      key={r}
-                      onClick={() => setRange(r)}
-                    >
-                      {r === "Custom" && <CalendarDays size={13} />}
-                      {r}
-                    </button>
-                  ),
-                )}
+                {[
+                  "Today",
+                  "7D",
+                  "30D",
+                  "90D",
+                  "YTD",
+                  "12M",
+                  "All",
+                  "Custom",
+                ].map((r) => (
+                  <button
+                    className={range === r ? "selected" : ""}
+                    key={r}
+                    onClick={() => setRange(r)}
+                  >
+                    {r === "Custom" && <CalendarDays size={13} />}
+                    {r}
+                  </button>
+                ))}
               </div>
               <div className="date-detail">
                 {range === "Custom" ? (
@@ -1100,7 +1120,9 @@ function Dashboard() {
                         <span className="soft-label">Recognized revenue</span>
                         <small>
                           <span className="live-dot" />
-                          Approved & delivered orders
+                          Delivered orders
+                          {approved.length > 0 &&
+                            ` · +${money(approvedValue, true)} approved, awaiting delivery`}
                         </small>
                       </div>
                       <Chart
@@ -1569,7 +1591,7 @@ function Dashboard() {
               )}
               {screen === "Orders" && (
                 <>
-                  <div className="summary-grid">
+                  <div className="summary-grid five">
                     <Summary
                       label="Total orders"
                       value={scoped.length.toLocaleString()}
@@ -1588,6 +1610,14 @@ function Dashboard() {
                         scoped.filter((o) => o.status === "Pending").length,
                       )}
                       icon={<Clock />}
+                    />
+                    <Summary
+                      label="Approved, awaiting delivery"
+                      value={String(approved.length)}
+                      note={
+                        approved.length ? money(approvedValue, true) : undefined
+                      }
+                      icon={<Truck />}
                     />
                     <Summary
                       label="Recognized revenue"
@@ -2331,6 +2361,32 @@ function Dashboard() {
                 <span>Sales representative</span>
                 <strong>{drawer.staff}</strong>
               </p>
+              {drawer.channel === "Online" && (
+                <>
+                  <p>
+                    <span>Channel</span>
+                    <strong>Online reservation</strong>
+                  </p>
+                  <p>
+                    <span>Email</span>
+                    <strong>{drawer.email}</strong>
+                  </p>
+                  <p>
+                    <span>Phone</span>
+                    <strong>{drawer.phone}</strong>
+                  </p>
+                  <p>
+                    <span>Reserved unit</span>
+                    <strong>{drawer.unitId}</strong>
+                  </p>
+                  {drawer.notes && (
+                    <p>
+                      <span>Customer note</span>
+                      <strong>{drawer.notes}</strong>
+                    </p>
+                  )}
+                </>
+              )}
               <p>
                 <span>Organization</span>
                 <strong>Vehicle Store</strong>
@@ -2348,37 +2404,24 @@ function Dashboard() {
                 ))}
               </select>
             </Field>
+            {drawer.channel === "Online" && (
+              <p className="status-hint">
+                Pending: reserved online, waiting for the customer to visit.
+                Approved: visit and deal confirmed. Delivered: paid and handed
+                over, so the vehicle becomes Sold. Cancelled releases the
+                vehicle back to stock.
+              </p>
+            )}
             <h3>Order journey</h3>
             <div className="order-journey">
-              {[
-                "Order placed",
-                "Test drive completed",
-                drawer.payment === "Financed"
-                  ? "Financing reviewed"
-                  : "Cash payment confirmed",
-                drawer.status === "Delivered"
-                  ? "Vehicle delivered"
-                  : drawer.status === "Cancelled"
-                    ? "Order cancelled"
-                    : "Awaiting delivery",
-              ].map((label, i) => (
-                <div key={label}>
-                  <span
-                    className={
-                      i < 3 || drawer.status === "Delivered" ? "complete" : ""
-                    }
-                  >
+              {journeySteps(drawer).map((step) => (
+                <div key={step.label}>
+                  <span className={step.done ? "complete" : ""}>
                     <Check size={13} />
                   </span>
                   <p>
-                    {label}
-                    <small>
-                      {i === 0
-                        ? drawer.date
-                        : i === 3
-                          ? drawer.status
-                          : "Completed"}
-                    </small>
+                    {step.label}
+                    <small>{step.note}</small>
                   </p>
                 </div>
               ))}
@@ -2524,16 +2567,19 @@ function Summary({
   label,
   value,
   icon,
+  note,
 }: {
   label: string;
   value: string;
   icon: ReactNode;
+  note?: string;
 }) {
   return (
     <div className="card summary-card">
       <div>
         <p>{label}</p>
         <strong>{value}</strong>
+        {note && <small>{note}</small>}
       </div>
       <span>{icon}</span>
     </div>

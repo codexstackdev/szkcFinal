@@ -30,7 +30,7 @@ import {
   Inbox,
 } from "lucide-react";
 import { money } from "./helpers";
-// Local UI fallback: components live here; shared visual tokens live in index.css.
+
 export const palette = [
   "var(--primary)",
   "var(--chart-secondary)",

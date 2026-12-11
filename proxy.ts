@@ -10,6 +10,10 @@ const DEPT_HOME: Record<Exclude<Dept, "none">, string> = {
   super: "/superadmin",
 };
 
+const APPLIANCE_ADMIN_URL =
+  process.env.APPLIANCE_ADMIN_URL ??
+  "https://appliance-store.nightmare52506.workers.dev/#admin/login?returnTo=admin%2Fdashboard";
+
 const COOKIE_NAME = "tkn";
 const secret = new TextEncoder().encode(process.env.SECRET_KEY);
 
@@ -31,7 +35,7 @@ export async function proxy(req: NextRequest) {
 
   const isLoginPage = pathname === "/";
   const protectedBase = Object.values(DEPT_HOME).find(
-    (base) => pathname === base || pathname.startsWith(base + "/")
+    (base) => pathname === base || pathname.startsWith(base + "/"),
   );
 
   if (!dept) {
@@ -51,6 +55,12 @@ export async function proxy(req: NextRequest) {
   }
 
   const home = DEPT_HOME[dept];
+
+  if (dept === "appliance" && isLoginPage) return NextResponse.next();
+
+  if (dept === "appliance" && protectedBase === home) {
+    return NextResponse.redirect(new URL(APPLIANCE_ADMIN_URL));
+  }
 
   if (isLoginPage) {
     return NextResponse.redirect(new URL(home, req.url));
