@@ -9,6 +9,9 @@ const SOURCES = {
   appliance:
     https(process.env.APPLIANCE_API_URL) ??
     "https://appliance-store.nightmare52506.workers.dev/api/sales-summary",
+  applianceInventory:
+    https(process.env.APPLIANCE_INVENTORY_URL) ??
+    "https://appliance-store.nightmare52506.workers.dev/api/inventory",
   musical: https(process.env.MUSICAL_API_URL),
 };
 
@@ -69,8 +72,27 @@ const summarize = (raw: any) =>
       )
     : null;
 
-function applianceDetail(raw: any) {
-  if (!raw) return null;
+// Every product at or below its reorder point (no date range: stock is a snapshot).
+function applianceLowStock(inv: any) {
+  if (!inv) return null;
+  const products: any[] = Array.isArray(inv.products) ? inv.products : [];
+  return products
+    .filter((p) => Number(p.available) <= Number(p.reorderPoint))
+    .map((p) => ({
+      sku: String(p.model),
+      item: String(p.name),
+      organization: APPLIANCE_ORG,
+      department: "Appliances",
+      stock: Number(p.available),
+      reorder: Number(p.reorderPoint),
+      status: Number(p.available) <= 0 ? "Critical" : "Low stock",
+    }));
+}
+
+function applianceDetail(rawIn: any, inv?: any) {
+  const lowItems = applianceLowStock(inv);
+  if (!rawIn && !lowItems) return null;
+  const raw = rawIn ?? {};
   const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
   return {
     orders: list(raw.orders)
@@ -83,7 +105,7 @@ function applianceDetail(raw: any) {
         amount: peso(Number(o.amount || 0)),
         status: String(o.status ?? "Pending"),
       })),
-    inventory: [],
+    inventory: lowItems ?? [],
     customers: list(raw.customers)
       .slice()
       .sort((a, b) =>
@@ -108,7 +130,7 @@ function applianceDetail(raw: any) {
         type: "Sales",
       })),
     activeCustomers: Number(raw.activeCustomers || 0),
-    lowStock: Number(raw.lowStock || 0),
+    lowStock: lowItems ? lowItems.length : Number(raw.lowStock || 0),
     marginPct: typeof raw.marginPct === "number" ? raw.marginPct : null,
   };
 }
@@ -367,9 +389,18 @@ async function build() {
     }
     return null;
   };
-  const [appliance, vehicle, musical, vehicleDetail, vehicleDailyRaw, admins] =
+  const [
+    appliance,
+    applianceInventory,
+    vehicle,
+    musical,
+    vehicleDetail,
+    vehicleDailyRaw,
+    admins,
+  ] =
     await Promise.all([
       keep("appliance", load(SOURCES.appliance, undefined, lastGood.appliance ? 4000 : 8000)),
+      keep("applianceInventory", load(SOURCES.applianceInventory, undefined, lastGood.applianceInventory ? 4000 : 8000)),
       keep("vehicle", loadVehicle()),
       keep("musical", load(SOURCES.musical, process.env.MUSICAL_API_TOKEN, lastGood.musical ? 4000 : 8000)),
       keep("vehicleDetail", loadVehicleDetail()),
@@ -407,7 +438,7 @@ async function build() {
         }
       : null,
     vehicleDetail,
-    applianceDetail: applianceDetail(appliance),
+    applianceDetail: applianceDetail(appliance, applianceInventory),
     daily: {
       musical: musicalDaily
         ? { ...musicalDaily, ok: reconciles(musicalDaily.rows, musicalSummary.monthly, musicalDaily.from, today) }
