@@ -1,10 +1,23 @@
 import { getAdmin } from "@/lib/auth";
-import { sb } from "@/lib/vehicle";
+import {
+  addDays,
+  aggregateDaily,
+  day,
+  fetchVehicleDaily,
+  https,
+  loadVehicle,
+  loadVehicleDetail,
+  manilaDay,
+  peso,
+  type DailyRow,
+  type DailySeries,
+} from "@/lib/vehicleSource";
+import { saConfigured } from "@/lib/superadminDb";
+import { readVehicleSnapshot, syncVehicle } from "@/lib/superadminSync";
 import { connectDB } from "@/lib/connect";
 import adminModel from "@/models/adminSchema";
 import { after, NextRequest, NextResponse } from "next/server";
 
-const https = (url?: string) => (url?.startsWith("https://") ? url : undefined);
 const SOURCES = {
   appliance:
     https(process.env.APPLIANCE_API_URL) ??
@@ -20,7 +33,6 @@ const STALE_MS = 30 * 60_000; // serve instantly, refresh in the background
 let cache: { at: number; body: unknown } | null = null;
 let inflight: Promise<unknown> | null = null;
 const lastGood: Record<string, unknown> = {};
-let vehicleDailyCache: { at: number; value: DailySeries | null } | null = null;
 
 async function load(url?: string, token?: string, timeoutMs = 8000) {
   if (!url) return null;
@@ -35,32 +47,6 @@ async function load(url?: string, token?: string, timeoutMs = 8000) {
     return null;
   }
 }
-
-async function loadVehicle() {
-  const url = https(process.env.SUPABASE_URL);
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return null;
-  try {
-    const res = await fetch(`${url}/rest/v1/rpc/vehicle_sales_summary`, {
-      method: "POST",
-      headers: {
-        apikey: key,
-
-        ...(key.startsWith("eyJ") ? { Authorization: `Bearer ${key}` } : {}),
-        "Content-Type": "application/json",
-      },
-      body: "{}",
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
-    return res.ok ? await res.json() : null;
-  } catch {
-    return null;
-  }
-}
-
-const peso = (n: number) => `₱${Math.round(n).toLocaleString("en-PH")}`;
-const day = (v: unknown) => (v ? String(v).slice(0, 10) : "—");
 
 const APPLIANCE_ORG = "Appliances Division";
 const DETAIL_KEYS = new Set(["orders", "customers", "activities", "inventory"]);
@@ -135,123 +121,6 @@ function applianceDetail(rawIn: any, inv?: any) {
   };
 }
 
-async function loadVehicleDetail() {
-  if (
-    !https(process.env.SUPABASE_URL) ||
-    !process.env.SUPABASE_SERVICE_ROLE_KEY
-  )
-    return null;
-  const q = async (path: string): Promise<any[]> => {
-    try {
-      const r = await sb(path);
-      const j = r.ok ? await r.json() : [];
-      return Array.isArray(j) ? j : [];
-    } catch {
-      return [];
-    }
-  };
-  const [orders, products, customers, activity] = await Promise.all([
-    q(
-      "vehicle_orders?select=id,ordered_at,amount,status,customer_id,vehicle_customers(name),vehicle_products(margin_pct)&order=ordered_at.desc&limit=1000",
-    ),
-    q("vehicle_products?select=sku,name,stock,low_stock_at&order=name"),
-    q("vehicle_customers?select=*"),
-    q("vehicle_activity_log?order=created_at.desc&limit=100"),
-  ]);
-  const ORG = "Vehicles Division";
-  const yearAgo = Date.now() - 365 * 86400000;
-
-  const perCustomer = new Map<
-    string,
-    { n: number; ltv: number; last: number }
-  >();
-  let paidTotal = 0;
-  let marginTotal = 0;
-  for (const o of orders) {
-    const id = String(o.customer_id ?? "");
-    const c = perCustomer.get(id) ?? { n: 0, ltv: 0, last: 0 };
-    c.n += 1;
-    const amount = Number(o.amount || 0);
-    if (o.status === "Paid") {
-      c.ltv += amount;
-      paidTotal += amount;
-      marginTotal +=
-        (amount * Number(o.vehicle_products?.margin_pct || 0)) / 100;
-    }
-    c.last = Math.max(c.last, new Date(o.ordered_at).getTime() || 0);
-    perCustomer.set(id, c);
-  }
-
-  const lowItems = products.filter(
-    (p) => Number(p.stock) < Number(p.low_stock_at ?? 0),
-  );
-  const customerRows = customers.map((c) => {
-    const st = perCustomer.get(String(c.id)) ?? { n: 0, ltv: 0, last: 0 };
-    return {
-      name: String(c.name ?? "—"),
-      email: String(c.email ?? c.phone ?? "—"),
-      organization: ORG,
-      orders: st.n,
-      lifetimeValue: peso(st.ltv),
-      status: st.last >= yearAgo ? "Active" : "Inactive",
-    };
-  });
-
-  return {
-    orders: orders.slice(0, 200).map((o) => ({
-      id: String(o.id),
-      customer: String(o.vehicle_customers?.name ?? "—"),
-      organization: ORG,
-      date: day(o.ordered_at),
-      amount: peso(Number(o.amount || 0)),
-      status: String(o.status ?? "Pending"),
-    })),
-    inventory: lowItems.map((p) => ({
-      sku: String(p.sku),
-      item: String(p.name),
-      organization: ORG,
-      department: "Vehicles",
-      stock: Number(p.stock),
-      reorder: Number(p.low_stock_at ?? 0),
-      status: Number(p.stock) === 0 ? "Critical" : "Low stock",
-    })),
-    customers: customerRows,
-    activities: activity.map((a) => ({
-      action:
-        String(a.action ?? "").replace(/[_-]+/g, " ") +
-        (a.detail ? ` · ${a.detail}` : ""),
-      user: String(a.actor ?? "System"),
-      target: String(a.entity_id ?? a.entity ?? ""),
-      time: day(a.created_at),
-      type: a.entity === "inventory" ? "Inventory" : "Sales",
-    })),
-    activeCustomers: customerRows.filter((c) => c.status === "Active").length,
-    lowStock: lowItems.length,
-    marginPct: paidTotal > 0 ? (marginTotal / paidTotal) * 100 : null,
-  };
-}
-
-type DailyRow = { day: string; grossSales: number; orders: number };
-type DailySeries = { rows: DailyRow[]; from: string; to: string };
-
-const manilaDay = (value: string | number | Date) =>
-  new Date(new Date(value).getTime() + 8 * 3600_000).toISOString().slice(0, 10);
-const addDays = (day: string, n: number) =>
-  new Date(new Date(`${day}T00:00:00Z`).getTime() + n * 86400000)
-    .toISOString()
-    .slice(0, 10);
-
-function aggregateDaily(items: { day: string; amount: number }[]): DailyRow[] {
-  const map = new Map<string, DailyRow>();
-  for (const { day, amount } of items) {
-    const row = map.get(day) ?? { day, grossSales: 0, orders: 0 };
-    row.grossSales += amount;
-    row.orders += 1;
-    map.set(day, row);
-  }
-  return [...map.values()].sort((a, b) => a.day.localeCompare(b.day));
-}
-
 // Safety net: only trust daily rows when whole recent months add up to the division's monthly rows.
 function reconciles(
   rows: DailyRow[],
@@ -273,59 +142,11 @@ function reconciles(
   });
 }
 
-async function loadVehicleDaily(): Promise<DailySeries | null> {
-  if (vehicleDailyCache && Date.now() - vehicleDailyCache.at < 5 * 60_000)
-    return vehicleDailyCache.value;
-  const value = await fetchVehicleDaily();
-  if (value) vehicleDailyCache = { at: Date.now(), value };
-  return value;
-}
-
-async function fetchVehicleDaily(): Promise<DailySeries | null> {
-  if (
-    !https(process.env.SUPABASE_URL) ||
-    !process.env.SUPABASE_SERVICE_ROLE_KEY
-  )
-    return null;
-  const PAGE = 1000;
-  const to = manilaDay(Date.now());
-  const from = addDays(to, -799);
-  const base = `vehicle_orders?select=ordered_at,amount&status=eq.Paid&ordered_at=gte.${from}T00:00:00%2B08:00&order=ordered_at.asc`;
-  try {
-    const first = await sb(base, {
-      headers: { Range: `0-${PAGE - 1}`, Prefer: "count=exact" },
-    });
-    if (!first.ok) return null;
-    const head: any[] = await first.json();
-    const total = Number((first.headers.get("content-range") ?? "").split("/")[1]);
-    const pages = Number.isFinite(total)
-      ? Math.min(Math.ceil(total / PAGE), 40)
-      : 1;
-    const rest = await Promise.all(
-      Array.from({ length: Math.max(pages - 1, 0) }, async (_, i) => {
-        const r = await sb(base, {
-          headers: { Range: `${(i + 1) * PAGE}-${(i + 2) * PAGE - 1}` },
-        });
-        return r.ok ? ((await r.json()) as any[]) : null;
-      }),
-    );
-    if (rest.some((r) => r === null)) return null;
-    const all = head.concat(...(rest as any[][]));
-    const rows = aggregateDaily(
-      all.map((o) => ({
-        day: manilaDay(o.ordered_at),
-        amount: Number(o.amount || 0),
-      })),
-    );
-    return { rows, from, to };
-  } catch {
-    return null;
-  }
-}
-
 function applianceDaily(raw: any): DailySeries | null {
   const list: any[] = Array.isArray(raw?.orders) ? raw.orders : [];
-  const dates = list.map((o) => String(o.date ?? "").slice(0, 10)).filter(Boolean);
+  const dates = list
+    .map((o) => String(o.date ?? "").slice(0, 10))
+    .filter(Boolean);
   if (!dates.length) return null;
   const newest = dates.reduce((a, b) => (a > b ? a : b));
   const oldest = dates.reduce((a, b) => (a < b ? a : b));
@@ -372,10 +193,16 @@ async function loadAdmins() {
   }
 }
 
-async function build() {
+const SNAPSHOT_MAX_MS = 10 * 60_000;
+async function build(forceSync = false) {
+  if (saConfigured()) {
+    const cur = await readVehicleSnapshot();
+    const age = cur?.syncedAt ? Date.now() - cur.syncedAt : Infinity;
+    if (forceSync || age > SNAPSHOT_MAX_MS) await syncVehicle();
+  }
   const timings: Record<string, number> = {};
   const stale: string[] = [];
-  const keep = async <T,>(name: string, work: Promise<T | null>) => {
+  const keep = async <T>(name: string, work: Promise<T | null>) => {
     const t0 = Date.now();
     const value = await work;
     timings[name] = Date.now() - t0;
@@ -389,6 +216,10 @@ async function build() {
     }
     return null;
   };
+  // Vehicle data comes from the superadmin's OWN db (a synced snapshot).
+  // If SA_SUPABASE_* is not set yet, fall back to reading the vehicle db directly.
+  const useSA = saConfigured();
+  const snap = useSA ? readVehicleSnapshot() : Promise.resolve(null);
   const [
     appliance,
     applianceInventory,
@@ -397,19 +228,50 @@ async function build() {
     vehicleDetail,
     vehicleDailyRaw,
     admins,
-  ] =
-    await Promise.all([
-      keep("appliance", load(SOURCES.appliance, undefined, lastGood.appliance ? 4000 : 8000)),
-      keep("applianceInventory", load(SOURCES.applianceInventory, undefined, lastGood.applianceInventory ? 4000 : 8000)),
-      keep("vehicle", loadVehicle()),
-      keep("musical", load(SOURCES.musical, process.env.MUSICAL_API_TOKEN, lastGood.musical ? 4000 : 8000)),
-      keep("vehicleDetail", loadVehicleDetail()),
-      keep("vehicleDaily", loadVehicleDaily()),
-      loadAdmins(),
-    ]);
+  ] = await Promise.all([
+    keep(
+      "appliance",
+      load(SOURCES.appliance, undefined, lastGood.appliance ? 4000 : 8000),
+    ),
+    keep(
+      "applianceInventory",
+      load(
+        SOURCES.applianceInventory,
+        undefined,
+        lastGood.applianceInventory ? 4000 : 8000,
+      ),
+    ),
+    keep(
+      "vehicle",
+      useSA ? snap.then((x) => x?.summary ?? null) : loadVehicle(),
+    ),
+    keep(
+      "musical",
+      load(
+        SOURCES.musical,
+        process.env.MUSICAL_API_TOKEN,
+        lastGood.musical ? 4000 : 8000,
+      ),
+    ),
+    keep(
+      "vehicleDetail",
+      useSA ? snap.then((x) => x?.detail ?? null) : loadVehicleDetail(),
+    ),
+    keep(
+      "vehicleDaily",
+      useSA ? snap.then((x) => x?.daily ?? null) : fetchVehicleDaily(),
+    ),
+    loadAdmins(),
+  ]);
+  const snapshotAt = (await snap)?.syncedAt ?? null;
   const vehicleDaily =
     vehicleDailyRaw &&
-    reconciles(vehicleDailyRaw.rows, vehicle?.monthly, vehicleDailyRaw.from, vehicleDailyRaw.to)
+    reconciles(
+      vehicleDailyRaw.rows,
+      vehicle?.monthly,
+      vehicleDailyRaw.from,
+      vehicleDailyRaw.to,
+    )
       ? vehicleDailyRaw
       : null;
   const {
@@ -441,7 +303,15 @@ async function build() {
     applianceDetail: applianceDetail(appliance, applianceInventory),
     daily: {
       musical: musicalDaily
-        ? { ...musicalDaily, ok: reconciles(musicalDaily.rows, musicalSummary.monthly, musicalDaily.from, today) }
+        ? {
+            ...musicalDaily,
+            ok: reconciles(
+              musicalDaily.rows,
+              musicalSummary.monthly,
+              musicalDaily.from,
+              today,
+            ),
+          }
         : null,
       vehicle: vehicleDaily ? { ...vehicleDaily, ok: true } : null,
       appliance: (() => {
@@ -451,14 +321,19 @@ async function build() {
     },
     today,
     admins,
-    sources: { stale, timings },
+    sources: {
+      stale,
+      timings,
+      vehicleDb: useSA ? "superadmin" : "direct",
+      snapshotAt,
+    },
   };
   return body;
 }
 
-function refresh() {
+function refresh(forceSync = false) {
   if (!inflight)
-    inflight = build()
+    inflight = build(forceSync)
       .then((body) => {
         cache = { at: Date.now(), body };
         return body;
@@ -492,5 +367,5 @@ export async function GET(req: NextRequest) {
       });
     }
   }
-  return NextResponse.json(await refresh());
+  return NextResponse.json(await refresh(force));
 }
