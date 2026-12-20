@@ -1,5 +1,7 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { sb, vehicleAdmin } from "@/lib/vehicle";
+import { saConfigured } from "@/lib/superadminDb";
+import { syncVehicle } from "@/lib/superadminSync";
 
 const Q: Record<string, string> = {
   products: "vehicle_products?order=name",
@@ -81,5 +83,7 @@ export async function PATCH(
     method: "PATCH",
     body: JSON.stringify({ status: body.status }),
   });
+  // keep the superadmin's copy in step with this change
+  if (r.ok && saConfigured()) after(() => syncVehicle().catch(() => {}));
   return NextResponse.json({ success: r.ok }, { status: r.ok ? 200 : 502 });
 }

@@ -195,10 +195,14 @@ async function loadAdmins() {
 
 const SNAPSHOT_MAX_MS = 10 * 60_000;
 async function build(forceSync = false) {
+  let syncError: string | null = null;
   if (saConfigured()) {
     const cur = await readVehicleSnapshot();
     const age = cur?.syncedAt ? Date.now() - cur.syncedAt : Infinity;
-    if (forceSync || age > SNAPSHOT_MAX_MS) await syncVehicle();
+    if (forceSync || age > SNAPSHOT_MAX_MS) {
+      const r: any = await syncVehicle();
+      if (!r.ok) syncError = String(r.error ?? "Vehicle sync failed");
+    }
   }
   const timings: Record<string, number> = {};
   const stale: string[] = [];
@@ -326,6 +330,7 @@ async function build(forceSync = false) {
       timings,
       vehicleDb: useSA ? "superadmin" : "direct",
       snapshotAt,
+      syncError,
     },
   };
   return body;

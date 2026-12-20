@@ -519,6 +519,7 @@ const Page: React.FC = () => {
       musicalDetail?: DivisionDetail | null;
       daily?: Partial<Record<DivisionKey, DailySeries | null>>;
       today?: string;
+      sources?: { syncError?: string | null };
       admins?: StaffMember[];
     }
   >({});
@@ -553,7 +554,7 @@ const Page: React.FC = () => {
       }
     } catch {}
     setRefreshing(true);
-    fetch("/api/v1/superadmin/stats")
+    fetch("/api/v1/superadmin/stats?fresh")
       .then((res) => res.json())
       .then((data) => {
         if (data?.today) {
@@ -1735,6 +1736,11 @@ const Page: React.FC = () => {
                 · {organization}
               </span>
               <span>
+                {divisions.sources?.syncError && (
+                  <span className="mr-2 text-destructive">
+                    Vehicle sync failed: {divisions.sources.syncError}
+                  </span>
+                )}
                 {notice ||
                   `${refreshing ? "Refreshing…" : updatedAt ? `Updated ${updatedLabel}` : "Updated just now"} · ${periodLabel}`}
               </span>
